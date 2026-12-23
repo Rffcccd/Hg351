@@ -91,15 +91,11 @@ class MainActivity : Activity() {
     private lateinit var devicesCountText: TextView
     private lateinit var devicesListText: TextView
     private lateinit var devicesRefreshButton: Button
-    private var deviceMonitorRunning = false
-    private var lastDeviceSnapshot: String = ""
-    private val deviceRefreshRunnable = object : Runnable {
-        override fun run() {
-            if (!deviceMonitorRunning) return
-            if (phase == Phase.IDLE && isWifiConnected()) refreshConnectedDevices()
-            handler.postDelayed(this, 12_000L)
-        }
-    }
+    private var scanToken = 0
+    private var scanRunning = false
+    private var scanTick = 0
+    private var scanLogins = 0
+    private var scanLoginAt = 0L
 
     private var phase: Phase = Phase.IDLE
     private var currentHost: String = "192.168.1.1"
@@ -398,7 +394,7 @@ class MainActivity : Activity() {
         }
         devicesCard.addView(devicesCountText, matchWrap(bottom = 8))
         devicesListText = TextView(this).apply {
-            text = "اضغط «تحديث الأجهزة» لقراءة قائمة Connected Equipments من الراوتر."
+            text = "اضغط «تحديث الأجهزة» لقراءة الأجهزة من الراوتر."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(textSecondary)
             setPadding(dp(8), dp(8), dp(8), dp(8))
@@ -674,6 +670,7 @@ class MainActivity : Activity() {
 
         countdownTimer?.cancel()
         handler.removeCallbacksAndMessages(null)
+        stopDeviceScan()
         pollScheduled = false
         runToken++
         val myToken = runToken
@@ -802,10 +799,10 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun submitLogin(token: Int) {
+    private fun loginScript(): String {
         val u = JSONObject.quote(currentUser)
         val p = JSONObject.quote(currentPass)
-        evalJs(token, JS_HELPERS + """
+        return JS_HELPERS + """
             (function(){
               var docs = hgDocs();
               for (var i = 0; i < docs.length; i++) {
@@ -851,7 +848,11 @@ class MainActivity : Activity() {
               }
               return 'NO_LOGIN_FORM';
             })();
-        """.trimIndent()) { raw ->
+        """.trimIndent()
+    }
+
+    private fun submitLogin(token: Int) {
+        evalJs(token, loginScript()) { raw ->
             val res = raw?.trim('"').orEmpty()
             log("Login result: $res")
             when {
@@ -1167,93 +1168,100 @@ class MainActivity : Activity() {
     }
 
     private fun refreshConnectedDevices() {
+        if (scanRunning || (phase != Phase.IDLE && phase != Phase.DONE)) return
         if (!isWifiConnected()) {
             devicesCountText.text = "عدد الأجهزة: --"
             devicesListText.text = "اتصل بشبكة الراوتر أولاً."
             return
         }
         saveSettings()
-        currentHost = routerIpInput.text.toString().trim().ifBlank { "192.168.1.1" }
+        currentHost = sanitizeHost(routerIpInput.text.toString()).ifBlank { "192.168.1.1" }
+        currentUser = userInput.text.toString().trim()
+        currentPass = passInput.text.toString()
+        scanRunning = true
+        scanTick = 0
+        scanLogins = 0
+        scanLoginAt = 0L
+        val token = ++scanToken
         devicesRefreshButton.isEnabled = false
         devicesRefreshButton.text = "جارٍ قراءة الراوتر..."
-        devicesListText.text = "جارٍ فتح صفحة Connected Equipments..."
-        // The router UI keeps its authenticated session in this WebView's cookies.
-        web.loadUrl("http://$currentHost/html/content.asp")
-        handler.postDelayed({
-            web.evaluateJavascript("""
-                (function(){
-                  function docs(){
-                    var out=[], seen=[];
-                    function walk(w){
-                      if(!w || seen.indexOf(w)>=0) return;
-                      seen.push(w);
-                      try { if(w.document) out.push(w.document); } catch(e){ return; }
-                      try { for(var i=0;i<w.frames.length;i++) walk(w.frames[i]); } catch(e){}
+        devicesCountText.text = "عدد الأجهزة: --"
+        devicesListText.text = "جارٍ تسجيل الدخول وقراءة الأجهزة..."
+        bindWifiNetwork()
+        web.loadUrl("http://$currentHost/")
+        handler.postDelayed({ scanStep(token) }, 1500L)
+    }
+
+    private fun scanStep(token: Int) {
+        if (!scanRunning || token != scanToken) return
+        scanTick++
+        if (scanTick > 20) {
+            finishScan("لم أستطع قراءة قائمة الأجهزة. افتح «عرض سجل الخطوات» وانسخ ما فيه وأرسله للمطوّر.")
+            return
+        }
+        val check = JS_HELPERS + """
+            (function(){
+              var docs = hgDocs();
+              for (var i = 0; i < docs.length; i++) {
+                if (hgFindPasswordInput(docs[i])) return 'LOGIN';
+              }
+              return 'IN';
+            })();
+        """.trimIndent()
+        web.evaluateJavascript(check) { state ->
+            if (!scanRunning || token != scanToken) return@evaluateJavascript
+            if (state?.trim('"') == "LOGIN") {
+                val now = System.currentTimeMillis()
+                if (now - scanLoginAt > 4000L) {
+                    if (scanLogins >= 2) {
+                        finishScan("لم يقبل الراوتر بيانات الدخول. تأكد من اسم المستخدم وكلمة المرور.")
+                        return@evaluateJavascript
                     }
-                    walk(window); return out;
-                  }
-                  var ds=docs();
-                  // Select the router menu item by its visible label when the landing page is shown.
-                  for(var k=0;k<ds.length;k++){
-                    var as=ds[k].querySelectorAll('a,span,td,div');
-                    for(var j=0;j<as.length;j++){
-                      var t=(as[j].innerText||as[j].textContent||'').replace(/\s+/g,' ').trim().toLowerCase();
-                      if(t==='connected equipments' && as[j].tagName==='A'){
-                        try { as[j].click(); } catch(e){}
-                        break;
-                      }
-                    }
-                  }
-                  var all=[];
-                  for(var q=0;q<ds.length;q++){
-                    var tables=ds[q].querySelectorAll('table');
-                    for(var ti=0;ti<tables.length;ti++){
-                      var rows=tables[ti].querySelectorAll('tr');
-                      for(var ri=0;ri<rows.length;ri++){
-                        var cells=rows[ri].querySelectorAll('td');
-                        if(cells.length<3) continue;
-                        var vals=[];
-                        for(var ci=0;ci<cells.length;ci++) vals.push((cells[ci].innerText||cells[ci].textContent||'').trim());
-                        var line=vals.join(' | ');
-                        var ip=line.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/);
-                        var mac=line.match(/\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b/i);
-                        if(ip && mac) all.push({ip:ip[0],mac:mac[0].toUpperCase(),line:line});
-                      }
-                    }
-                  }
-                  var unique={}, list=[];
-                  for(var x=0;x<all.length;x++){
-                    if(!unique[all[x].mac]){unique[all[x].mac]=1;list.push(all[x]);}
-                  }
-                  return JSON.stringify({count:list.length,devices:list,body:(ds[0]&&ds[0].body?ds[0].body.innerText:'').slice(0,500)});
-                })();
-            """.trimIndent()) { raw ->
-                val obj = parseJsonResult(raw)
-                val arr = obj?.optJSONArray("devices")
-                if (obj != null && arr != null && arr.length() >= 0) {
-                    val count = obj.optInt("count", 0)
-                    devicesCountText.text = "عدد الأجهزة: $count"
-                    val lines = ArrayList<String>()
-                    for (i in 0 until arr.length()) {
-                        val item = arr.optJSONObject(i) ?: continue
-                        lines.add("${i + 1}. ${item.optString("ip")}\\nMAC: ${item.optString("mac")}")
-                    }
-                    devicesListText.text = if (lines.isEmpty()) {
-                        "لم يتم العثور على أجهزة في الجداول. تأكد من تسجيل الدخول وافتح صفحة Connected Equipments."
-                    } else lines.joinToString("\\n\\n")
-                    lastDeviceSnapshot = lines.joinToString("|")
-                    log("تم تحديث قائمة الأجهزة: $count")
-                } else {
-                    devicesCountText.text = "عدد الأجهزة: --"
-                    devicesListText.text = "تعذر قراءة الجدول. سجّل الدخول للراوتر من المتصفح ثم أعد المحاولة."
+                    scanLogins++
+                    scanLoginAt = now
+                    web.evaluateJavascript(loginScript()) { r -> log("دخول (قائمة الأجهزة): ${r?.trim('"')}") }
                 }
-                devicesRefreshButton.isEnabled = true
-                devicesRefreshButton.text = "تحديث الأجهزة"
-                deviceMonitorRunning = true
-                handler.removeCallbacks(deviceRefreshRunnable)
-                handler.postDelayed(deviceRefreshRunnable, 12_000L)
+                handler.postDelayed({ scanStep(token) }, 1000L)
+            } else {
+                readDevices(token)
             }
-        }, 2200L)
+        }
+    }
+
+    private fun readDevices(token: Int) {
+        web.evaluateJavascript(JS_HELPERS + JSONObject.quote(currentHost).let { "var hgHost = $it;\n" } + DEVICE_SCAN_JS) { raw ->
+            if (!scanRunning || token != scanToken) return@evaluateJavascript
+            val obj = parseJsonResult(raw)
+            val arr = obj?.optJSONArray("devices")
+            if (arr != null && arr.length() > 0) {
+                val lines = (0 until arr.length()).map { i ->
+                    val d = arr.getJSONObject(i)
+                    "${i + 1}. ${d.optString("ip")}\nMAC: ${d.optString("mac")}"
+                }
+                devicesCountText.text = "عدد الأجهزة: ${arr.length()}"
+                log("مصدر القائمة: ${obj.optString("from")}")
+                finishScan(lines.joinToString("\n\n"))
+            } else {
+                if (scanTick % 5 == 0 && obj != null) {
+                    log("صفحات فُحصت: ${obj.optString("tried")}")
+                    log("عناصر القائمة: ${obj.optString("menu")}")
+                }
+                handler.postDelayed({ scanStep(token) }, 1500L)
+            }
+        }
+    }
+
+    private fun finishScan(message: String) {
+        devicesListText.text = message
+        stopDeviceScan()
+        if (phase == Phase.IDLE) unbindWifiNetwork()
+    }
+
+    private fun stopDeviceScan() {
+        scanRunning = false
+        scanToken++
+        devicesRefreshButton.isEnabled = true
+        devicesRefreshButton.text = "تحديث الأجهزة"
     }
 
     private fun fail(message: String) {
@@ -1391,7 +1399,7 @@ class MainActivity : Activity() {
         runToken++
         countdownTimer?.cancel()
         handler.removeCallbacksAndMessages(null)
-        deviceMonitorRunning = false
+        scanRunning = false
         unbindWifiNetwork()
         if (::web.isInitialized) {
             web.stopLoading()
@@ -1401,6 +1409,65 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        private val DEVICE_SCAN_JS = """
+            (function(){
+              var docs = hgDocs(), found = {}, from = '', tried = [], menu = [];
+              var bad = /reboot|reset|restore|default|factory|logout|upgrade|backup|save|delete|remove|add|apply|\.cgi/i;
+              var good = /lan|host|dhcp|device|user|station|wlan|status|connect|equip|client/i;
+              var prefix = hgHost.split('.').slice(0, 3).join('.') + '.';
+              function scan(text, src) {
+                if (!text) return;
+                text = text.replace(/\\x([0-9a-f]{2})/gi, function(m, h) { return String.fromCharCode(parseInt(h, 16)); });
+                var records = text.split(/<\/tr>|\)\s*,|\}|\n\s*\n|;/i);
+                for (var i = 0; i < records.length; i++) {
+                  var macs = records[i].match(/\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b/gi);
+                  var ips = records[i].match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g);
+                  if (!macs || macs.length !== 1 || !ips) continue;
+                  for (var j = 0; j < ips.length; j++) {
+                    var ip = ips[j];
+                    if (ip.indexOf(prefix) !== 0 || ip === hgHost || /\.(0|255)\b/.test(ip.slice(prefix.length - 1))) continue;
+                    var mac = macs[0].toUpperCase().replace(/-/g, ':');
+                    if (!found[mac]) { found[mac] = ip; from = from || src; }
+                    break;
+                  }
+                }
+              }
+              var urls = {};
+              for (var d = 0; d < docs.length; d++) {
+                var html = docs[d].documentElement ? docs[d].documentElement.innerHTML : '';
+                scan(html, docs[d].location.pathname);
+                var links = html.match(/[\w\/.\-]+\.(?:asp|html|htm|js)\b/gi) || [];
+                for (var l = 0; l < links.length; l++) {
+                  if (good.test(links[l]) && !bad.test(links[l])) {
+                    try { urls[new URL(links[l], docs[d].location.href).pathname] = 1; } catch (e) {}
+                  }
+                }
+                var els = docs[d].querySelectorAll('a,span,td,li,div');
+                for (var k = 0; k < els.length; k++) {
+                  if (els[k].children.length > 1) continue;
+                  var t = (els[k].textContent || '').replace(/\s+/g, ' ').trim();
+                  if (!t || t.length > 32) continue;
+                  if (menu.indexOf(t) < 0 && menu.length < 40 && (els[k].tagName === 'A' || els[k].tagName === 'LI')) menu.push(t);
+                  if (/^(connected (equipments?|devices?)|home network|lan status|lan|user devices?)\b/i.test(t) && !hgIsForbidden(t)) {
+                    try { els[k].click(); } catch (e) {}
+                  }
+                }
+              }
+              var list = Object.keys(urls).slice(0, 15);
+              for (var u = 0; u < list.length; u++) {
+                try {
+                  var x = new XMLHttpRequest();
+                  x.open('GET', list[u], false);
+                  x.send();
+                  tried.push(list[u] + ':' + x.status);
+                  if (x.status === 200) scan(x.responseText, list[u]);
+                } catch (e) {}
+              }
+              var devices = Object.keys(found).map(function(m) { return { mac: m, ip: found[m] }; });
+              return JSON.stringify({ devices: devices, from: from, tried: tried.join(' '), menu: menu.join(' / ') });
+            })();
+        """.trimIndent()
+
         // Recursive frame-aware JS helpers tailored for Huawei HG531 V1 (Vodafone Egypt).
         // NOTE: Keep free of bare '$' characters because Kotlin raw strings interpolate '$'.
         private val JS_HELPERS = """
