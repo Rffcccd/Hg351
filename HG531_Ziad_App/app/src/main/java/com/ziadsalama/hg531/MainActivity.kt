@@ -470,7 +470,7 @@ class MainActivity : Activity() {
         }, matchWrap(bottom = 12))
 
         page.addView(TextView(this).apply {
-            text = "Made by Ziad Salama Ibrahim • v2.6"
+            text = "Made by Ziad Salama Ibrahim • v2.7"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.rgb(130, 134, 139))
             gravity = Gravity.CENTER
@@ -838,7 +838,7 @@ class MainActivity : Activity() {
                 hgSetValue(pw, $p);
 
                 // Priority 1: Huawei HG531 V1 exact login button/challenge call
-                var btnLogin = d.getElementById('btnLogin') || d.getElementById('btnSubmit');
+                var btnLogin = d.getElementById('btnLogin');
                 if (btnLogin) {
                   try { btnLogin.click(); return 'CLICKED_' + btnLogin.id; } catch (e) {}
                 }
@@ -1995,6 +1995,9 @@ class MainActivity : Activity() {
             }
 
             function hgFindPasswordInput(d) {
+              // Only the real login page. Other pages (e.g. WLAN) have password fields
+              // that must never be filled or submitted.
+              if (!d.getElementById('btnLogin')) return null;
               var direct = d.getElementById('txt_Password') || d.getElementById('Password');
               if (direct && direct.type === 'password' && hgIsVisible(direct)) return direct;
               var pws = d.querySelectorAll('input[type=password]');
