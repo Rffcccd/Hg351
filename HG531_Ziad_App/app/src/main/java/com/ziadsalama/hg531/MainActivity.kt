@@ -472,7 +472,7 @@ class MainActivity : Activity() {
         }, matchWrap(bottom = 12))
 
         page.addView(TextView(this).apply {
-            text = "Made by Ziad Salama Ibrahim • v2.8"
+            text = "Made by Ziad Salama Ibrahim • v2.9"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.rgb(130, 134, 139))
             gravity = Gravity.CENTER
@@ -1792,31 +1792,25 @@ class MainActivity : Activity() {
                   if (add) { press(add); return 'NEW'; }
                   return 'WAIT_NEW inputs=' + inputs.length;
                 }
-                var submit = null;
-                for (var up = inputs[0].parentElement; up && !submit; up = up.parentElement) submit = find(up, 'submit');
-                if (!submit) return 'WAIT_SUBMIT';
+                var meta = function(e) {
+                  return norm([e.value, e.textContent, e.id, e.name, e.className, e.title, e.getAttribute('onclick'), e.getAttribute('src')].join(' '));
+                };
+                var submit = null, box1 = null;
+                for (var up = inputs[0].parentElement, n = 0; up && !submit && n < 8; up = up.parentElement, n++) {
+                  var ctl = [].slice.call(up.querySelectorAll('input[type=submit],input[type=button],input[type=image],button,a,[onclick]')).filter(function(e) {
+                    return e !== inputs[0] && !/cancel|remove|delete|help|reset|back|\bnew\b/.test(meta(e)) && !e.contains(inputs[0]);
+                  });
+                  var named = ctl.filter(function(e) { return /submit|apply|save|btnok/.test(meta(e)); });
+                  var real = ctl.filter(function(e) { return /^(INPUT|BUTTON)/.test(e.tagName); });
+                  submit = named.filter(shown)[0] || real.filter(shown)[0] || named[0] || null;
+                  if (up.tagName === 'TABLE' && !box1) box1 = up;
+                }
+                if (!submit) {
+                  return 'WAIT_SUBMIT ' + (box1 || inputs[0].parentElement).outerHTML.replace(/\s+/g, ' ').slice(0, 700);
+                }
                 hgSetValue(inputs[0], hgMac);
                 press(submit);
                 return 'SUBMITTED';
-              }
-              if (!hgTried) {
-                var sources = docs.map(function(x) { return { base: x.location.href, text: x.documentElement.innerHTML }; });
-                try {
-                  var req = new XMLHttpRequest();
-                  req.open('GET', '/js/usermenu.js', false);
-                  req.send();
-                  if (req.status === 200) sources.push({ base: location.origin + '/', text: req.responseText });
-                } catch (e) {}
-                for (var m = 0; m < sources.length; m++) {
-                  var links = sources[m].text.match(/[\w\/.\-]*(?:wlan|wl|mac)[\w\-]*(?:filter|acl)[\w\-]*\.asp|[\w\/.\-]*filter[\w\-]*wlan[\w\-]*\.asp/i);
-                  if (!links) continue;
-                  var link = links[0];
-                  if (link.charAt(0) !== '/' && link.indexOf('html/') === 0) link = '/' + link;
-                  var target;
-                  try { target = new URL(link, sources[m].base).href; } catch (e) { continue; }
-                  location.href = target;
-                  return 'GOTO ' + target;
-                }
               }
               for (var q = 0; q < docs.length; q++) {
                 var tab = find(docs[q], 'wlan filtering');
