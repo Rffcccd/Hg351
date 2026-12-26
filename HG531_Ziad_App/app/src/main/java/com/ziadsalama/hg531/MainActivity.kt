@@ -1786,7 +1786,8 @@ class MainActivity : Activity() {
                   if (add) { press(add); return 'NEW'; }
                   return 'WAIT';
                 }
-                var submit = find(d, 'submit');
+                var submit = null;
+                for (var up = inputs[0].parentElement; up && !submit; up = up.parentElement) submit = find(up, 'submit');
                 if (!submit) return 'WAIT';
                 hgSetValue(inputs[0], hgMac);
                 press(submit);
