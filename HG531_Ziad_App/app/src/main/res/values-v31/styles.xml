@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/vodafone_red</item>
+        <item name="android:statusBarColor">@color/vodafone_dark_red</item>
+        <!-- Plain red system splash, so the symbol only appears as it is drawn. -->
+        <item name="android:windowSplashScreenBackground">@color/vodafone_red</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>
+    </style>
+</resources>

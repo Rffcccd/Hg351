@@ -475,7 +475,7 @@ class MainActivity : Activity() {
         }, matchWrap(bottom = 12))
 
         page.addView(TextView(this).apply {
-            text = "Made by Ziad Salama Ibrahim • v3.0"
+            text = "Made by Ziad Salama Ibrahim • v3.1"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.rgb(130, 134, 139))
             gravity = Gravity.CENTER
@@ -494,10 +494,10 @@ class MainActivity : Activity() {
             setBackgroundColor(vodafoneRed)
             isClickable = true
         }
-        splash.addView(android.widget.ImageView(this).apply {
-            setImageResource(R.drawable.ic_launcher_foreground)
-        }, FrameLayout.LayoutParams(dp(240), dp(240), Gravity.CENTER))
+        splash.addView(PowerDrawView(this), FrameLayout.LayoutParams(dp(240), dp(240), Gravity.CENTER))
         splash.addView(TextView(this).apply {
+            alpha = 0f
+            animate().alpha(1f).setStartDelay(900L).setDuration(700L).start()
             text = "Made by ZIAD SALAMA IBRAHIM"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             setTextColor(Color.WHITE)
@@ -513,10 +513,10 @@ class MainActivity : Activity() {
             FrameLayout.LayoutParams.MATCH_PARENT
         ))
         splash.postDelayed({
-            splash.animate().alpha(0f).setDuration(250L).withEndAction {
+            splash.animate().alpha(0f).setDuration(400L).withEndAction {
                 (splash.parent as? android.view.ViewGroup)?.removeView(splash)
             }.start()
-        }, 1500L)
+        }, 2300L)
     }
 
     private val autoRefresh = object : Runnable {
