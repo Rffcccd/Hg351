@@ -167,7 +167,10 @@ class MainActivity : Activity() {
         cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
 
         buildUiAndHiddenWebView()
+        showSplash()
         loadSavedSettings()
+        scanSources = getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+            .getStringSet("device_pages", emptySet()).orEmpty().toList()
         renderDevices()
 
         if (savedInstanceState == null && autoRebootSwitch.isChecked) {
@@ -472,7 +475,7 @@ class MainActivity : Activity() {
         }, matchWrap(bottom = 12))
 
         page.addView(TextView(this).apply {
-            text = "Made by Ziad Salama Ibrahim • v2.9"
+            text = "Made by Ziad Salama Ibrahim • v3.0"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.rgb(130, 134, 139))
             gravity = Gravity.CENTER
@@ -485,6 +488,71 @@ class MainActivity : Activity() {
         ))
         setContentView(root)
     }
+
+    private fun showSplash() {
+        val splash = FrameLayout(this).apply {
+            setBackgroundColor(vodafoneRed)
+            isClickable = true
+        }
+        splash.addView(android.widget.ImageView(this).apply {
+            setImageResource(R.drawable.ic_launcher_foreground)
+        }, FrameLayout.LayoutParams(dp(240), dp(240), Gravity.CENTER))
+        splash.addView(TextView(this).apply {
+            text = "Made by ZIAD SALAMA IBRAHIM"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextColor(Color.WHITE)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+        }, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM
+        ).apply { bottomMargin = dp(56) })
+        addContentView(splash, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        splash.postDelayed({
+            splash.animate().alpha(0f).setDuration(250L).withEndAction {
+                (splash.parent as? android.view.ViewGroup)?.removeView(splash)
+            }.start()
+        }, 1500L)
+    }
+
+    private val autoRefresh = object : Runnable {
+        override fun run() {
+            silentRefresh()
+            handler.postDelayed(this, AUTO_REFRESH_MS)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        handler.removeCallbacks(autoRefresh)
+        handler.postDelayed(autoRefresh, AUTO_REFRESH_MS)
+    }
+
+    override fun onPause() {
+        handler.removeCallbacks(autoRefresh)
+        super.onPause()
+    }
+
+    // Re-reads the list in the open router session without touching the screen if nothing changed.
+    private fun silentRefresh() {
+        if (scanRunning || blockRunning || phase != Phase.IDLE || scanSources.isEmpty() || !sessionOpen()) return
+        val token = scanToken
+        web.evaluateJavascript(scanScript(true)) { raw ->
+            if (token != scanToken || scanRunning || blockRunning) return@evaluateJavascript
+            val arr = parseJsonResult(raw)?.optJSONArray("devices") ?: return@evaluateJavascript
+            if (arr.length() > 0 && arr.toString() != lastDevices.toString()) {
+                lastDevices = arr
+                devicesCountText.text = "عدد الأجهزة: ${arr.length()}"
+                renderDevices()
+            }
+        }
+    }
+
+    private fun sessionOpen() = web.url?.startsWith("http://$currentHost/") == true
 
     private fun configureWebView(wv: WebView) {
         val cookies = CookieManager.getInstance()
@@ -694,6 +762,7 @@ class MainActivity : Activity() {
         handler.removeCallbacksAndMessages(null)
         stopDeviceScan()
         stopBlock()
+        handler.postDelayed(autoRefresh, AUTO_REFRESH_MS)
         pollScheduled = false
         runToken++
         val myToken = runToken
@@ -1191,7 +1260,8 @@ class MainActivity : Activity() {
     }
 
     private fun refreshConnectedDevices() {
-        if (scanRunning || blockRunning || (phase != Phase.IDLE && phase != Phase.DONE)) return
+        if (blockRunning || (phase != Phase.IDLE && phase != Phase.DONE)) return
+        stopDeviceScan()
         if (!isWifiConnected()) {
             devicesCountText.text = "عدد الأجهزة: --"
             devicesListText.text = "اتصل بشبكة الراوتر أولاً."
@@ -1206,14 +1276,11 @@ class MainActivity : Activity() {
         scanLogins = 0
         scanLoginAt = 0L
         val token = ++scanToken
-        devicesRefreshButton.isEnabled = false
         devicesRefreshButton.text = "جارٍ قراءة الراوتر..."
-        devicesCountText.text = "عدد الأجهزة: --"
         devicesListText.text = "جارٍ تسجيل الدخول وقراءة الأجهزة..."
         scanLastResult = ""
         bindWifiNetwork()
-        val sessionOpen = web.url?.startsWith("http://$currentHost/") == true
-        if (sessionOpen && scanSources.isNotEmpty()) {
+        if (sessionOpen() && scanSources.isNotEmpty()) {
             web.evaluateJavascript(scanScript(true)) { raw ->
                 if (!scanRunning || token != scanToken) return@evaluateJavascript
                 val arr = parseJsonResult(raw)?.optJSONArray("devices")
@@ -1222,9 +1289,13 @@ class MainActivity : Activity() {
         } else openRouter(token)
     }
 
+    // Always start a clean router session: a stale one is what stopped later refreshes.
     private fun openRouter(token: Int) {
-        web.loadUrl("http://$currentHost/")
-        handler.postDelayed({ scanStep(token) }, 400L)
+        CookieManager.getInstance().removeAllCookies {
+            if (!scanRunning || token != scanToken) return@removeAllCookies
+            web.loadUrl("http://$currentHost/")
+            handler.postDelayed({ scanStep(token) }, 300L)
+        }
     }
 
     private fun scanScript(fast: Boolean): String {
@@ -1404,13 +1475,13 @@ class MainActivity : Activity() {
         devicesRefreshButton.isEnabled = false
         bindWifiNetwork()
         web.loadUrl("http://$currentHost/")
-        handler.postDelayed({ blockStep(token) }, 800L)
+        handler.postDelayed({ blockStep(token) }, 300L)
     }
 
     private fun blockStep(token: Int) {
         if (!blockRunning || token != blockToken) return
         blockTick++
-        if (blockTick > 45) {
+        if (blockTick > 150) {
             finishBlock(
                 if (blockSubmitted) "أرسلت الطلب للراوتر لكن لم أتأكد أنه حُفظ. راجع صفحة WLAN Filtering. $lastJsAlert"
                 else "لم أستطع الوصول لصفحة WLAN Filtering، ولم يتغير شيء في قائمة الحظر."
@@ -1424,7 +1495,7 @@ class MainActivity : Activity() {
             if (state != lastBlockState) log("الحظر: $state")
             lastBlockState = state
             if (state.startsWith("GOTO")) triedDirect = true
-            var wait = 900L
+            var wait = 300L
             when (state) {
                 "LOGIN" -> if (System.currentTimeMillis() - blockLoginAt > 4000L) {
                     blockLoginAt = System.currentTimeMillis()
@@ -1448,19 +1519,22 @@ class MainActivity : Activity() {
                 }
                 "REMOVED" -> {
                     blockSubmitted = true
-                    wait = 2500L
+                    wait = 1200L
                 }
                 "BLOCKED" -> {
                     blockedPrefs().edit().putString(blockMac, blockTitle).apply()
+                    lastDevices = org.json.JSONArray((0 until lastDevices.length())
+                        .map { lastDevices.getJSONObject(it) }
+                        .filter { it.optString("mac") != blockMac })
+                    devicesCountText.text = "عدد الأجهزة: ${lastDevices.length()}"
                     renderDevices()
                     finishBlock("تم حظر الجهاز ✅ ($blockMac)")
                     return@evaluateJavascript
                 }
                 "SUBMITTED" -> {
                     blockSubmitted = true
-                    wait = 2000L
+                    wait = 800L
                 }
-                "NAV" -> wait = 1800L
             }
             handler.postDelayed({ blockStep(token) }, wait)
         }
@@ -1534,7 +1608,14 @@ class MainActivity : Activity() {
                     scanLoginAt = now
                     web.evaluateJavascript(loginScript()) { r -> log("دخول (قائمة الأجهزة): ${r?.trim('"')}") }
                 }
-                handler.postDelayed({ scanStep(token) }, 350L)
+                handler.postDelayed({ scanStep(token) }, 250L)
+            } else if (scanSources.isNotEmpty() && scanTick <= 8) {
+                web.evaluateJavascript(scanScript(true)) { raw ->
+                    if (!scanRunning || token != scanToken) return@evaluateJavascript
+                    val arr = parseJsonResult(raw)?.optJSONArray("devices")
+                    if (arr != null && arr.length() > 0) showDevices(arr)
+                    else handler.postDelayed({ scanStep(token) }, 300L)
+                }
             } else {
                 readDevices(token)
             }
@@ -1553,6 +1634,8 @@ class MainActivity : Activity() {
                     val src = obj.optJSONArray("sources")
                     scanSources = if (src == null) emptyList() else (0 until src.length()).map { src.getString(it) }
                     log("مصدر القائمة: ${scanSources.joinToString()}")
+                    getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit()
+                        .putStringSet("device_pages", scanSources.toSet()).apply()
                     showDevices(arr)
                     if ((0 until arr.length()).all { arr.getJSONObject(it).optString("name").isBlank() }) {
                         val info = obj.optJSONArray("info")
@@ -1578,7 +1661,6 @@ class MainActivity : Activity() {
         devicesListText.text = message
         stopDeviceScan()
         log("انتهت قراءة الأجهزة.")
-        if (phase == Phase.IDLE) unbindWifiNetwork()
     }
 
     private fun stopDeviceScan() {
@@ -1733,6 +1815,8 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        private const val AUTO_REFRESH_MS = 8_000L
+
         private val BLOCK_JS = """
             (function(){
               var docs = hgDocs();
@@ -1746,6 +1830,12 @@ class MainActivity : Activity() {
                 return strong[0] || hits[hits.length - 1] || null;
               };
               var press = function(e) { (e.querySelector('a,button,input') || e).click(); };
+              var recent = function(key) {
+                var h = window.__hgBlock || (window.__hgBlock = {});
+                if (h[key] && Date.now() - h[key] < 2500) return true;
+                h[key] = Date.now();
+                return false;
+              };
               for (var i = 0; i < docs.length; i++) if (hgFindPasswordInput(docs[i])) return 'LOGIN';
               var st = window.__hgBlock || (window.__hgBlock = {});
               for (var p = 0; p < docs.length; p++) {
@@ -1789,7 +1879,7 @@ class MainActivity : Activity() {
                 });
                 if (inputs.length !== 1) {
                   var add = find(d, 'new');
-                  if (add) { press(add); return 'NEW'; }
+                  if (add) { if (recent('new')) return 'WAIT_FORM'; press(add); return 'NEW'; }
                   return 'WAIT_NEW inputs=' + inputs.length;
                 }
                 var meta = function(e) {
@@ -1814,7 +1904,7 @@ class MainActivity : Activity() {
               }
               for (var q = 0; q < docs.length; q++) {
                 var tab = find(docs[q], 'wlan filtering');
-                if (tab) { press(tab); return 'NAV'; }
+                if (tab) { if (recent('tab')) return 'NAV'; press(tab); return 'NAV'; }
               }
               for (var r = 0; r < docs.length; r++) {
                 var basic = find(docs[r], 'basic');
@@ -1823,8 +1913,8 @@ class MainActivity : Activity() {
                 var after = all.filter(function(e) {
                   return shown(e) && e.children.length <= 1 && label(e) === 'wlan' && (basic.compareDocumentPosition(e) & 4);
                 });
-                if (after.length) press(after.filter(function(e) { return e.tagName === 'A'; })[0] || after[after.length - 1]);
-                else press(basic);
+                if (after.length) { if (!recent('wlan')) press(after.filter(function(e) { return e.tagName === 'A'; })[0] || after[after.length - 1]); }
+                else if (!recent('basic')) press(basic);
                 return 'NAV';
               }
               return 'WAIT_NOMENU ' + docs.map(function(x) {
