@@ -93,6 +93,12 @@ class MainActivity : Activity() {
     private lateinit var devicesBox: LinearLayout
     private var lastDevices = org.json.JSONArray()
     private lateinit var devicesRefreshButton: Button
+    private var blockToken = 0
+    private var blockRunning = false
+    private var blockMac = ""
+    private var blockTick = 0
+    private var blockSubmitted = false
+    private var blockLoginAt = 0L
     private var scanToken = 0
     private var scanRunning = false
     private var scanTick = 0
@@ -460,7 +466,7 @@ class MainActivity : Activity() {
         }, matchWrap(bottom = 12))
 
         page.addView(TextView(this).apply {
-            text = "Made by Ziad Salama Ibrahim • v2.4"
+            text = "Made by Ziad Salama Ibrahim • v2.5"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.rgb(130, 134, 139))
             gravity = Gravity.CENTER
@@ -507,6 +513,10 @@ class MainActivity : Activity() {
             override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
                 val msg = message.orEmpty().trim()
                 log("JS Confirm [$phase]: $msg")
+                if (blockRunning && blockSubmitted && !isFactoryResetText(msg)) {
+                    result?.confirm()
+                    return true
+                }
                 val safeRebootConfirm = phase == Phase.WAITING_REBOOT_CONFIRM && !isFactoryResetText(msg)
                 if (safeRebootConfirm) {
                     rebootConfirmAccepted = true
@@ -677,6 +687,7 @@ class MainActivity : Activity() {
         countdownTimer?.cancel()
         handler.removeCallbacksAndMessages(null)
         stopDeviceScan()
+        stopBlock()
         pollScheduled = false
         runToken++
         val myToken = runToken
@@ -1174,7 +1185,7 @@ class MainActivity : Activity() {
     }
 
     private fun refreshConnectedDevices() {
-        if (scanRunning || (phase != Phase.IDLE && phase != Phase.DONE)) return
+        if (scanRunning || blockRunning || (phase != Phase.IDLE && phase != Phase.DONE)) return
         if (!isWifiConnected()) {
             devicesCountText.text = "عدد الأجهزة: --"
             devicesListText.text = "اتصل بشبكة الراوتر أولاً."
@@ -1279,6 +1290,15 @@ class MainActivity : Activity() {
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
                 setTextColor(textSecondary)
             })
+            if (!isMe) row.addView(TextView(this).apply {
+                text = "حذف"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(Color.WHITE)
+                typeface = Typeface.DEFAULT_BOLD
+                background = roundRect(vodafoneRed, dp(10).toFloat())
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                setOnClickListener { confirmBlock(mac, title, ip) }
+            }, wrapParams().apply { marginStart = dp(10) })
             devicesBox.addView(row, matchWrap(bottom = 8))
         }
     }
@@ -1299,6 +1319,96 @@ class MainActivity : Activity() {
             }
             .setNegativeButton("إلغاء", null)
             .show()
+    }
+
+    private fun confirmBlock(mac: String, title: String, ip: String) {
+        if (scanRunning || blockRunning || (phase != Phase.IDLE && phase != Phase.DONE)) return
+        val mine = myAddresses()
+        val knowMe = (0 until lastDevices.length()).any { mine.contains(lastDevices.getJSONObject(it).optString("ip")) }
+        if (!knowMe) {
+            devicesListText.text = "لم أستطع تحديد موبايلك في القائمة، لذلك لن أحظر أي جهاز. حدّث الأجهزة ثم حاول مرة أخرى."
+            return
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("حذف الجهاز من الواي فاي؟")
+            .setMessage("$title\n$ip\n$mac\n\nسيُضاف إلى قائمة الحظر في الراوتر. للرجوع: Basic ← WLAN ← WLAN Filtering ثم Remove.")
+            .setPositiveButton("حذف") { _, _ -> startBlock(mac) }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun startBlock(mac: String) {
+        if (!isWifiConnected()) {
+            devicesListText.text = "اتصل بشبكة الراوتر أولاً."
+            return
+        }
+        currentHost = sanitizeHost(routerIpInput.text.toString()).ifBlank { "192.168.1.1" }
+        currentUser = userInput.text.toString().trim()
+        currentPass = passInput.text.toString()
+        blockMac = mac
+        blockTick = 0
+        blockSubmitted = false
+        blockLoginAt = 0L
+        blockRunning = true
+        lastJsAlert = ""
+        val token = ++blockToken
+        devicesListText.text = "جارٍ حظر $mac ..."
+        devicesRefreshButton.isEnabled = false
+        bindWifiNetwork()
+        web.loadUrl("http://$currentHost/")
+        handler.postDelayed({ blockStep(token) }, 800L)
+    }
+
+    private fun blockStep(token: Int) {
+        if (!blockRunning || token != blockToken) return
+        blockTick++
+        if (blockTick > 45) {
+            finishBlock(
+                if (blockSubmitted) "أرسلت طلب الحظر لكن لم أتأكد أنه حُفظ. راجع صفحة WLAN Filtering. $lastJsAlert"
+                else "لم أستطع الوصول لصفحة WLAN Filtering، ولم يتغير شيء في الحظر."
+            )
+            return
+        }
+        val script = JS_HELPERS + "var hgMac = ${JSONObject.quote(blockMac)};\nvar hgSent = $blockSubmitted;\n" + BLOCK_JS
+        web.evaluateJavascript(script) { raw ->
+            if (!blockRunning || token != blockToken) return@evaluateJavascript
+            val state = raw?.trim('"').orEmpty()
+            log("الحظر: $state")
+            var wait = 900L
+            when (state) {
+                "LOGIN" -> if (System.currentTimeMillis() - blockLoginAt > 4000L) {
+                    blockLoginAt = System.currentTimeMillis()
+                    web.evaluateJavascript(loginScript(), null)
+                }
+                "WHITELIST" -> {
+                    finishBlock("الراوتر مضبوط على Whitelist، ولن أغيّره حتى لا تنقطع أجهزتك. لم يتغير شيء.")
+                    return@evaluateJavascript
+                }
+                "BLOCKED" -> {
+                    finishBlock("تم حظر الجهاز ✅ ($blockMac)")
+                    return@evaluateJavascript
+                }
+                "SUBMITTED" -> {
+                    blockSubmitted = true
+                    wait = 2000L
+                }
+                "NAV" -> wait = 1800L
+            }
+            handler.postDelayed({ blockStep(token) }, wait)
+        }
+    }
+
+    private fun finishBlock(message: String) {
+        devicesListText.text = message
+        log(message)
+        stopBlock()
+        if (phase == Phase.IDLE) unbindWifiNetwork()
+    }
+
+    private fun stopBlock() {
+        blockRunning = false
+        blockToken++
+        devicesRefreshButton.isEnabled = true
     }
 
     private fun myAddresses(): Set<String> = try {
@@ -1555,6 +1665,67 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        private val BLOCK_JS = """
+            (function(){
+              var docs = hgDocs();
+              var norm = function(x) { return (x || '').replace(/\s+/g, ' ').trim().toLowerCase(); };
+              var shown = function(e) { return e.getClientRects().length > 0; };
+              var label = function(e) { return norm(e.tagName === 'INPUT' ? e.value : e.textContent); };
+              var find = function(d, text) {
+                var els = [].slice.call(d.querySelectorAll('button,input[type=button],input[type=submit],a,span,td,li,div'));
+                var hits = els.filter(function(e) { return shown(e) && e.children.length <= 1 && label(e) === text; });
+                var strong = hits.filter(function(e) { return e.tagName === 'A' || e.tagName === 'BUTTON' || e.tagName === 'INPUT'; });
+                return strong[0] || hits[hits.length - 1] || null;
+              };
+              var press = function(e) { (e.querySelector('a,button,input') || e).click(); };
+              for (var i = 0; i < docs.length; i++) if (hgFindPasswordInput(docs[i])) return 'LOGIN';
+              var st = window.__hgBlock || (window.__hgBlock = {});
+              for (var p = 0; p < docs.length; p++) {
+                var d = docs[p];
+                var text = norm(d.body ? d.body.innerText : '');
+                if (text.indexOf('filtering mode') < 0) continue;
+                var radios = d.querySelectorAll('input[type=radio]');
+                var box = d.querySelector('input[type=checkbox]');
+                if (radios.length < 2 || !box) return 'WAIT';
+                if (radios[1].checked) return 'WHITELIST';
+                if (!box.checked) { if (st.enable) return 'WAIT'; st.enable = 1; box.click(); return 'ENABLE'; }
+                if (!radios[0].checked) { radios[0].click(); return 'BLACKLIST'; }
+                var listed = text.replace(/-/g, ':').indexOf(hgMac.toLowerCase()) >= 0;
+                if (listed) return 'BLOCKED';
+                if (hgSent) return 'WAIT';
+                var inputs = [].slice.call(d.querySelectorAll('input')).filter(function(e) {
+                  return shown(e) && (e.type === 'text' || !e.getAttribute('type'));
+                });
+                if (inputs.length !== 1) {
+                  var add = find(d, 'new');
+                  if (add) { press(add); return 'NEW'; }
+                  return 'WAIT';
+                }
+                var submit = find(d, 'submit');
+                if (!submit) return 'WAIT';
+                hgSetValue(inputs[0], hgMac);
+                press(submit);
+                return 'SUBMITTED';
+              }
+              for (var q = 0; q < docs.length; q++) {
+                var tab = find(docs[q], 'wlan filtering');
+                if (tab) { press(tab); return 'NAV'; }
+              }
+              for (var r = 0; r < docs.length; r++) {
+                var basic = find(docs[r], 'basic');
+                if (!basic) continue;
+                var all = [].slice.call(docs[r].querySelectorAll('a,span,td,li,div'));
+                var after = all.filter(function(e) {
+                  return shown(e) && e.children.length <= 1 && label(e) === 'wlan' && (basic.compareDocumentPosition(e) & 4);
+                });
+                if (after.length) press(after.filter(function(e) { return e.tagName === 'A'; })[0] || after[after.length - 1]);
+                else press(basic);
+                return 'NAV';
+              }
+              return 'WAIT';
+            })();
+        """.trimIndent()
+
         private val DEVICE_SCAN_JS = """
             (function(){
               var docs = hgFast ? [] : hgDocs(), found = {}, names = {}, sources = {}, tried = [], menu = [];
