@@ -456,7 +456,7 @@ class MainActivity : Activity() {
         }, matchWrap(bottom = 12))
 
         page.addView(TextView(this).apply {
-            text = "Made by Ziad Salama Ibrahim"
+            text = "Made by Ziad Salama Ibrahim • v2.3"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.rgb(130, 134, 139))
             gravity = Gravity.CENTER
@@ -1239,7 +1239,7 @@ class MainActivity : Activity() {
     private fun scanStep(token: Int) {
         if (!scanRunning || token != scanToken) return
         scanTick++
-        if (scanTick > 50) {
+        if (scanTick > 45) {
             finishScan("لم أستطع قراءة قائمة الأجهزة. افتح «عرض سجل الخطوات» وانسخ ما فيه وأرسله للمطوّر.")
             return
         }
@@ -1280,7 +1280,7 @@ class MainActivity : Activity() {
             if (obj != null && arr != null && arr.length() > 0) {
                 // Accept once two reads in a row agree, so half-loaded pages are not shown.
                 val result = arr.toString()
-                if (result == scanLastResult) {
+                if (result == scanLastResult && (obj.optInt("pending") == 0 || scanTick > 15)) {
                     val src = obj.optJSONArray("sources")
                     scanSources = if (src == null) emptyList() else (0 until src.length()).map { src.getString(it) }
                     log("مصدر القائمة: ${scanSources.joinToString()}")
@@ -1290,9 +1290,11 @@ class MainActivity : Activity() {
                     handler.postDelayed({ scanStep(token) }, 250L)
                 }
             } else {
-                if (scanTick % 10 == 0 && obj != null) {
+                if ((scanTick == 15 || scanTick == 40) && obj != null) {
                     log("صفحات فُحصت: ${obj.optString("tried")}")
-                    log("عناصر القائمة: ${obj.optString("menu")}")
+                    val info = obj.optJSONArray("info")
+                    if (info == null || info.length() == 0) log("لا يوجد أي MAC في الصفحات.")
+                    else for (i in 0 until info.length()) log(info.getString(i))
                 }
                 handler.postDelayed({ scanStep(token) }, 600L)
             }
@@ -1495,39 +1497,90 @@ class MainActivity : Activity() {
                   }
                 }
               }
-              var urls = {};
-              for (var d = 0; d < docs.length; d++) {
-                var html = docs[d].documentElement ? docs[d].documentElement.innerHTML : '';
-                scan(html, docs[d].location.pathname);
-                var links = html.match(/[\w\/.\-]+\.(?:asp|html|htm|js)\b/gi) || [];
-                for (var l = 0; l < links.length; l++) {
-                  if (good.test(links[l]) && !bad.test(links[l])) {
-                    try { urls[new URL(links[l], docs[d].location.href).pathname] = 1; } catch (e) {}
-                  }
-                }
-                var els = docs[d].querySelectorAll('a,span,td,li,div');
-                for (var k = 0; k < els.length; k++) {
-                  if (els[k].children.length > 1) continue;
-                  var t = (els[k].textContent || '').replace(/\s+/g, ' ').trim();
-                  if (!t || t.length > 32) continue;
-                  if (menu.indexOf(t) < 0 && menu.length < 40 && (els[k].tagName === 'A' || els[k].tagName === 'LI')) menu.push(t);
-                  if (/^(connected (equipments?|devices?)|home network|lan status|lan|user devices?)\b/i.test(t) && !hgIsForbidden(t)) {
-                    try { els[k].click(); } catch (e) {}
-                  }
+              var origin = 'http://' + hgHost;
+              var info = [];
+              function probe(text, src) {
+                scan(text, src);
+                var n = (text.match(/(?:[0-9a-f]{2}(?::|-|\\x3a)){5}[0-9a-f]{2}/gi) || []);
+                if (n.length) {
+                  var at = text.indexOf(n[0]);
+                  var sample = text.slice(Math.max(0, at - 90), at + 60).replace(/\s+/g, ' ')
+                    .replace(/((?::|-|\\x3a)[0-9a-f]{2}){3}(?![0-9a-f])/gi, ':**:**:**');
+                  info.push(src + ' macs=' + n.length + ' [' + sample + ']');
                 }
               }
-              var list = hgFast ? hgKnown : hgKnown.concat(Object.keys(urls)).filter(function(v, i, a) { return a.indexOf(v) === i; }).slice(0, 12);
-              for (var u = 0; u < list.length; u++) {
-                try {
-                  var x = new XMLHttpRequest();
-                  x.open('GET', list[u], false);
-                  x.send();
-                  tried.push(list[u] + ':' + x.status);
-                  if (x.status === 200) scan(x.responseText, list[u]);
-                } catch (e) {}
+              if (hgFast) {
+                for (var f = 0; f < hgKnown.length; f++) {
+                  try {
+                    var x = new XMLHttpRequest();
+                    x.open('GET', hgKnown[f], false);
+                    x.send();
+                    if (x.status === 200) scan(x.responseText, hgKnown[f]);
+                  } catch (e) {}
+                }
+              } else {
+                var st = window.__hgScan || (window.__hgScan = { seen: {}, queue: [], text: {}, busy: 0, clicked: {} });
+                var enqueue = function(link, base) {
+                  try {
+                    var u = new URL(link, base);
+                    if (u.host !== new URL(origin).host) return;
+                    var path = u.pathname;
+                    if (st.seen[path] || bad.test(path) || /jquery|\.min\.js|language|\/res\//i.test(path)) return;
+                    st.seen[path] = 1;
+                    if (good.test(path)) st.queue.unshift(path); else st.queue.push(path);
+                  } catch (e) {}
+                };
+                var collect = function(text, base) {
+                  var links = text.match(/[\w\/.\-]+\.(?:asp|html|htm|js)\b/gi) || [];
+                  for (var l = 0; l < links.length; l++) {
+                    if (!good.test(links[l])) continue;
+                    enqueue(links[l], base);
+                    enqueue(links[l], origin + '/');
+                  }
+                };
+                for (var k0 = 0; k0 < hgKnown.length; k0++) enqueue(hgKnown[k0], origin + '/');
+                for (var d = 0; d < docs.length; d++) {
+                  var html = docs[d].documentElement ? docs[d].documentElement.innerHTML : '';
+                  probe(html, docs[d].location.pathname);
+                  collect(html, docs[d].location.href);
+                }
+                Object.keys(st.text).forEach(function(path) {
+                  probe(st.text[path], path);
+                  collect(st.text[path], origin + path);
+                });
+                while (st.busy < 2 && st.queue.length && Object.keys(st.seen).length < 80) {
+                  (function(path) {
+                    var r = new XMLHttpRequest();
+                    st.busy++;
+                    r.open('GET', path, true);
+                    r.timeout = 6000;
+                    r.onloadend = function() {
+                      st.busy--;
+                      if (r.status === 200) st.text[path] = r.responseText;
+                    };
+                    r.send();
+                  })(st.queue.shift());
+                }
+                tried = Object.keys(st.text);
+                // Open only the Connected Equipments page (Status first if it is not listed yet).
+                var click = function(name) {
+                  if (st.clicked[name]) return true;
+                  for (var q = 0; q < docs.length; q++) {
+                    var els = docs[q].querySelectorAll('a,span,td,li,div');
+                    for (var k = 0; k < els.length; k++) {
+                      var t = (els[k].textContent || '').replace(/\s+/g, ' ').trim();
+                      if (t.length <= 32 && menu.indexOf(t) < 0 && menu.length < 40 && els[k].tagName === 'A') menu.push(t);
+                      if (t.toLowerCase() !== name) continue;
+                      var target = els[k].querySelector('a') || els[k];
+                      try { target.click(); st.clicked[name] = 1; return true; } catch (e) {}
+                    }
+                  }
+                  return false;
+                };
+                if (!click('connected equipments')) click('status');
               }
               var devices = Object.keys(found).map(function(m) { return { mac: m, ip: found[m], name: names[m] || '' }; });
-              return JSON.stringify({ devices: devices, sources: Object.keys(sources), tried: tried.join(' '), menu: menu.join(' / ') });
+              return JSON.stringify({ devices: devices, sources: Object.keys(sources), tried: tried.join(' '), info: info.slice(0, 6), pending: hgFast ? 0 : window.__hgScan.queue.length + window.__hgScan.busy });
             })();
         """.trimIndent()
 
