@@ -96,6 +96,8 @@ class MainActivity : Activity() {
     private var scanTick = 0
     private var scanLogins = 0
     private var scanLoginAt = 0L
+    private var scanSources: List<String> = emptyList()
+    private var scanLastResult = ""
 
     private var phase: Phase = Phase.IDLE
     private var currentHost: String = "192.168.1.1"
@@ -1187,15 +1189,57 @@ class MainActivity : Activity() {
         devicesRefreshButton.text = "جارٍ قراءة الراوتر..."
         devicesCountText.text = "عدد الأجهزة: --"
         devicesListText.text = "جارٍ تسجيل الدخول وقراءة الأجهزة..."
+        scanLastResult = ""
         bindWifiNetwork()
+        val sessionOpen = web.url?.startsWith("http://$currentHost/") == true
+        if (sessionOpen && scanSources.isNotEmpty()) {
+            web.evaluateJavascript(scanScript(true)) { raw ->
+                if (!scanRunning || token != scanToken) return@evaluateJavascript
+                val arr = parseJsonResult(raw)?.optJSONArray("devices")
+                if (arr != null && arr.length() > 0) showDevices(arr) else openRouter(token)
+            }
+        } else openRouter(token)
+    }
+
+    private fun openRouter(token: Int) {
         web.loadUrl("http://$currentHost/")
-        handler.postDelayed({ scanStep(token) }, 1500L)
+        handler.postDelayed({ scanStep(token) }, 400L)
+    }
+
+    private fun scanScript(fast: Boolean): String {
+        val host = JSONObject.quote(currentHost)
+        val known = org.json.JSONArray(scanSources).toString()
+        return JS_HELPERS + "var hgHost = $host;\nvar hgKnown = $known;\nvar hgFast = $fast;\n" + DEVICE_SCAN_JS
+    }
+
+    private fun showDevices(arr: org.json.JSONArray) {
+        val lines = (0 until arr.length()).map { i ->
+            val d = arr.getJSONObject(i)
+            val name = d.optString("name")
+            "${i + 1}. ${deviceKind(name)}\n     ${name.ifBlank { "بدون اسم" }}\n     ${d.optString("ip")}  •  ${d.optString("mac")}"
+        }
+        devicesCountText.text = "عدد الأجهزة: ${arr.length()}"
+        finishScan(lines.joinToString("\n\n"))
+    }
+
+    private fun deviceKind(name: String): String {
+        val n = name.lowercase(Locale.ROOT)
+        fun has(vararg keys: String) = keys.any { n.contains(it) }
+        return when {
+            n.isBlank() -> "❔ جهاز غير معروف"
+            has("iphone") -> "📱 آيفون"
+            has("ipad", "tab") -> "📱 تابلت"
+            has("tv", "bravia", "chromecast") -> "📺 تلفزيون"
+            has("desktop", "laptop", "-pc", "macbook", "windows") -> "💻 كمبيوتر"
+            has("android", "galaxy", "samsung", "redmi", "xiaomi", "poco", "oppo", "realme", "vivo", "huawei", "honor", "infinix", "tecno", "nokia", "oneplus", "phone") -> "📱 تليفون"
+            else -> "🔹 جهاز"
+        }
     }
 
     private fun scanStep(token: Int) {
         if (!scanRunning || token != scanToken) return
         scanTick++
-        if (scanTick > 20) {
+        if (scanTick > 50) {
             finishScan("لم أستطع قراءة قائمة الأجهزة. افتح «عرض سجل الخطوات» وانسخ ما فيه وأرسله للمطوّر.")
             return
         }
@@ -1221,7 +1265,7 @@ class MainActivity : Activity() {
                     scanLoginAt = now
                     web.evaluateJavascript(loginScript()) { r -> log("دخول (قائمة الأجهزة): ${r?.trim('"')}") }
                 }
-                handler.postDelayed({ scanStep(token) }, 1000L)
+                handler.postDelayed({ scanStep(token) }, 350L)
             } else {
                 readDevices(token)
             }
@@ -1229,24 +1273,28 @@ class MainActivity : Activity() {
     }
 
     private fun readDevices(token: Int) {
-        web.evaluateJavascript(JS_HELPERS + JSONObject.quote(currentHost).let { "var hgHost = $it;\n" } + DEVICE_SCAN_JS) { raw ->
+        web.evaluateJavascript(scanScript(false)) { raw ->
             if (!scanRunning || token != scanToken) return@evaluateJavascript
             val obj = parseJsonResult(raw)
             val arr = obj?.optJSONArray("devices")
-            if (arr != null && arr.length() > 0) {
-                val lines = (0 until arr.length()).map { i ->
-                    val d = arr.getJSONObject(i)
-                    "${i + 1}. ${d.optString("ip")}\nMAC: ${d.optString("mac")}"
+            if (obj != null && arr != null && arr.length() > 0) {
+                // Accept once two reads in a row agree, so half-loaded pages are not shown.
+                val result = arr.toString()
+                if (result == scanLastResult) {
+                    val src = obj.optJSONArray("sources")
+                    scanSources = if (src == null) emptyList() else (0 until src.length()).map { src.getString(it) }
+                    log("مصدر القائمة: ${scanSources.joinToString()}")
+                    showDevices(arr)
+                } else {
+                    scanLastResult = result
+                    handler.postDelayed({ scanStep(token) }, 250L)
                 }
-                devicesCountText.text = "عدد الأجهزة: ${arr.length()}"
-                log("مصدر القائمة: ${obj.optString("from")}")
-                finishScan(lines.joinToString("\n\n"))
             } else {
-                if (scanTick % 5 == 0 && obj != null) {
+                if (scanTick % 10 == 0 && obj != null) {
                     log("صفحات فُحصت: ${obj.optString("tried")}")
                     log("عناصر القائمة: ${obj.optString("menu")}")
                 }
-                handler.postDelayed({ scanStep(token) }, 1500L)
+                handler.postDelayed({ scanStep(token) }, 600L)
             }
         }
     }
@@ -1411,10 +1459,22 @@ class MainActivity : Activity() {
     companion object {
         private val DEVICE_SCAN_JS = """
             (function(){
-              var docs = hgDocs(), found = {}, from = '', tried = [], menu = [];
+              var docs = hgFast ? [] : hgDocs(), found = {}, names = {}, sources = {}, tried = [], menu = [];
               var bad = /reboot|reset|restore|default|factory|logout|upgrade|backup|save|delete|remove|add|apply|\.cgi/i;
               var good = /lan|host|dhcp|device|user|station|wlan|status|connect|equip|client/i;
               var prefix = hgHost.split('.').slice(0, 3).join('.') + '.';
+              function pickName(rec) {
+                var parts = [], m, re = /"([^"<>]*)"|'([^'<>]*)'|<td[^>]*>([\s\S]*?)<\/td>/gi;
+                while ((m = re.exec(rec))) parts.push(m[1] || m[2] || m[3] || '');
+                for (var i = 0; i < parts.length; i++) {
+                  var v = parts[i].replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').trim();
+                  if (v.length < 2 || v.length > 40 || !/[a-z\u0600-\u06ff]/i.test(v)) continue;
+                  if (/([0-9a-f]{2}[:-]){5}|(\d{1,3}\.){3}|InternetGatewayDevice|[\/={}]/i.test(v)) continue;
+                  if (/^(dhcp|static|ethernet|wi-?fi|wlan|lan\d*|ssid[\s-]?\d*|802\.11.*|active|inactive|online|offline|true|false|on|off|yes|no|up|down|enabled?|disabled?|unknown|none|null|connected|delete|edit|center|left|right)$/i.test(v)) continue;
+                  return v;
+                }
+                return '';
+              }
               function scan(text, src) {
                 if (!text) return;
                 text = text.replace(/\\x([0-9a-f]{2})/gi, function(m, h) { return String.fromCharCode(parseInt(h, 16)); });
@@ -1422,12 +1482,15 @@ class MainActivity : Activity() {
                 for (var i = 0; i < records.length; i++) {
                   var macs = records[i].match(/\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b/gi);
                   var ips = records[i].match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g);
-                  if (!macs || macs.length !== 1 || !ips) continue;
+                  if (!macs || macs.length !== 1) continue;
+                  var key = macs[0].toUpperCase().replace(/-/g, ':');
+                  var nm = pickName(records[i]);
+                  if (nm && !names[key]) { names[key] = nm; sources[src] = 1; }
+                  if (!ips) continue;
                   for (var j = 0; j < ips.length; j++) {
                     var ip = ips[j];
                     if (ip.indexOf(prefix) !== 0 || ip === hgHost || /\.(0|255)\b/.test(ip.slice(prefix.length - 1))) continue;
-                    var mac = macs[0].toUpperCase().replace(/-/g, ':');
-                    if (!found[mac]) { found[mac] = ip; from = from || src; }
+                    if (!found[key]) { found[key] = ip; sources[src] = 1; }
                     break;
                   }
                 }
@@ -1453,7 +1516,7 @@ class MainActivity : Activity() {
                   }
                 }
               }
-              var list = Object.keys(urls).slice(0, 15);
+              var list = hgFast ? hgKnown : hgKnown.concat(Object.keys(urls)).filter(function(v, i, a) { return a.indexOf(v) === i; }).slice(0, 12);
               for (var u = 0; u < list.length; u++) {
                 try {
                   var x = new XMLHttpRequest();
@@ -1463,8 +1526,8 @@ class MainActivity : Activity() {
                   if (x.status === 200) scan(x.responseText, list[u]);
                 } catch (e) {}
               }
-              var devices = Object.keys(found).map(function(m) { return { mac: m, ip: found[m] }; });
-              return JSON.stringify({ devices: devices, from: from, tried: tried.join(' '), menu: menu.join(' / ') });
+              var devices = Object.keys(found).map(function(m) { return { mac: m, ip: found[m], name: names[m] || '' }; });
+              return JSON.stringify({ devices: devices, sources: Object.keys(sources), tried: tried.join(' '), menu: menu.join(' / ') });
             })();
         """.trimIndent()
 
