@@ -96,6 +96,9 @@ class MainActivity : Activity() {
     private var blockToken = 0
     private var blockRunning = false
     private var blockMac = ""
+    private var blockTitle = ""
+    private var unblocking = false
+    private var absentReads = 0
     private var blockTick = 0
     private var blockSubmitted = false
     private var blockLoginAt = 0L
@@ -163,6 +166,7 @@ class MainActivity : Activity() {
 
         buildUiAndHiddenWebView()
         loadSavedSettings()
+        renderDevices()
 
         if (savedInstanceState == null && autoRebootSwitch.isChecked) {
             handler.postDelayed({
@@ -466,7 +470,7 @@ class MainActivity : Activity() {
         }, matchWrap(bottom = 12))
 
         page.addView(TextView(this).apply {
-            text = "Made by Ziad Salama Ibrahim • v2.5"
+            text = "Made by Ziad Salama Ibrahim • v2.6"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.rgb(130, 134, 139))
             gravity = Gravity.CENTER
@@ -1301,6 +1305,43 @@ class MainActivity : Activity() {
             }, wrapParams().apply { marginStart = dp(10) })
             devicesBox.addView(row, matchWrap(bottom = 8))
         }
+        renderBlocked()
+    }
+
+    private fun blockedPrefs() = getSharedPreferences("blocked_devices", Context.MODE_PRIVATE)
+
+    private fun renderBlocked() {
+        val blocked = blockedPrefs().all
+        if (blocked.isEmpty()) return
+        devicesBox.addView(fieldLabel("الأجهزة المحظورة"), matchWrap(top = 8, bottom = 6))
+        for ((mac, value) in blocked) {
+            val title = value.toString()
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = roundRect(Color.rgb(253, 240, 240), dp(14).toFloat(), dividerColor, dp(1))
+            }
+            row.addView(TextView(this).apply {
+                text = "🚫 $title\n$mac"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(textPrimary)
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(TextView(this).apply {
+                text = "إرجاع"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(Color.WHITE)
+                typeface = Typeface.DEFAULT_BOLD
+                background = roundRect(successGreen, dp(10).toFloat())
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                setOnClickListener {
+                    if (!scanRunning && !blockRunning && (phase == Phase.IDLE || phase == Phase.DONE)) {
+                        startBlock(mac, title, true)
+                    }
+                }
+            }, wrapParams().apply { marginStart = dp(10) })
+            devicesBox.addView(row, matchWrap(bottom = 8))
+        }
     }
 
     private fun renameDevice(mac: String, current: String) {
@@ -1331,13 +1372,13 @@ class MainActivity : Activity() {
         }
         android.app.AlertDialog.Builder(this)
             .setTitle("حذف الجهاز من الواي فاي؟")
-            .setMessage("$title\n$ip\n$mac\n\nسيُضاف إلى قائمة الحظر في الراوتر. للرجوع: Basic ← WLAN ← WLAN Filtering ثم Remove.")
-            .setPositiveButton("حذف") { _, _ -> startBlock(mac) }
+            .setMessage("$title\n$ip\n$mac\n\nسيُضاف إلى قائمة الحظر في الراوتر. يمكنك إرجاعه من قائمة «الأجهزة المحظورة».")
+            .setPositiveButton("حذف") { _, _ -> startBlock(mac, title, false) }
             .setNegativeButton("إلغاء", null)
             .show()
     }
 
-    private fun startBlock(mac: String) {
+    private fun startBlock(mac: String, title: String, unblock: Boolean) {
         if (!isWifiConnected()) {
             devicesListText.text = "اتصل بشبكة الراوتر أولاً."
             return
@@ -1346,13 +1387,16 @@ class MainActivity : Activity() {
         currentUser = userInput.text.toString().trim()
         currentPass = passInput.text.toString()
         blockMac = mac
+        blockTitle = title
+        unblocking = unblock
+        absentReads = 0
         blockTick = 0
         blockSubmitted = false
         blockLoginAt = 0L
         blockRunning = true
         lastJsAlert = ""
         val token = ++blockToken
-        devicesListText.text = "جارٍ حظر $mac ..."
+        devicesListText.text = if (unblock) "جارٍ إرجاع $mac ..." else "جارٍ حظر $mac ..."
         devicesRefreshButton.isEnabled = false
         bindWifiNetwork()
         web.loadUrl("http://$currentHost/")
@@ -1364,12 +1408,12 @@ class MainActivity : Activity() {
         blockTick++
         if (blockTick > 45) {
             finishBlock(
-                if (blockSubmitted) "أرسلت طلب الحظر لكن لم أتأكد أنه حُفظ. راجع صفحة WLAN Filtering. $lastJsAlert"
-                else "لم أستطع الوصول لصفحة WLAN Filtering، ولم يتغير شيء في الحظر."
+                if (blockSubmitted) "أرسلت الطلب للراوتر لكن لم أتأكد أنه حُفظ. راجع صفحة WLAN Filtering. $lastJsAlert"
+                else "لم أستطع الوصول لصفحة WLAN Filtering، ولم يتغير شيء في قائمة الحظر."
             )
             return
         }
-        val script = JS_HELPERS + "var hgMac = ${JSONObject.quote(blockMac)};\nvar hgSent = $blockSubmitted;\n" + BLOCK_JS
+        val script = JS_HELPERS + "var hgMac = ${JSONObject.quote(blockMac)};\nvar hgSent = $blockSubmitted;\nvar hgUnblock = $unblocking;\n" + BLOCK_JS
         web.evaluateJavascript(script) { raw ->
             if (!blockRunning || token != blockToken) return@evaluateJavascript
             val state = raw?.trim('"').orEmpty()
@@ -1384,7 +1428,25 @@ class MainActivity : Activity() {
                     finishBlock("الراوتر مضبوط على Whitelist، ولن أغيّره حتى لا تنقطع أجهزتك. لم يتغير شيء.")
                     return@evaluateJavascript
                 }
+                "UNBLOCKED" -> {
+                    blockedPrefs().edit().remove(blockMac).apply()
+                    renderDevices()
+                    finishBlock("تم إرجاع الجهاز ✅ ($blockMac)")
+                    return@evaluateJavascript
+                }
+                "NOT_LISTED" -> if (++absentReads >= 3) {
+                    blockedPrefs().edit().remove(blockMac).apply()
+                    renderDevices()
+                    finishBlock("الجهاز غير موجود في قائمة الحظر بالراوتر.")
+                    return@evaluateJavascript
+                }
+                "REMOVED" -> {
+                    blockSubmitted = true
+                    wait = 2500L
+                }
                 "BLOCKED" -> {
+                    blockedPrefs().edit().putString(blockMac, blockTitle).apply()
+                    renderDevices()
                     finishBlock("تم حظر الجهاز ✅ ($blockMac)")
                     return@evaluateJavascript
                 }
@@ -1691,6 +1753,29 @@ class MainActivity : Activity() {
                 if (!box.checked) { if (st.enable) return 'WAIT'; st.enable = 1; box.click(); return 'ENABLE'; }
                 if (!radios[0].checked) { radios[0].click(); return 'BLACKLIST'; }
                 var listed = text.replace(/-/g, ':').indexOf(hgMac.toLowerCase()) >= 0;
+                if (hgUnblock) {
+                  if (!listed) return hgSent ? 'UNBLOCKED' : 'NOT_LISTED';
+                  if (hgSent) {
+                    var again = find(d, 'submit');
+                    if (again && !st.again) { st.again = 1; press(again); return 'SUBMIT_REMOVE'; }
+                    return 'WAIT';
+                  }
+                  var rows = [].slice.call(d.querySelectorAll('tr')).filter(function(e) {
+                    return norm(e.innerText).replace(/-/g, ':').indexOf(hgMac.toLowerCase()) >= 0 && e.querySelector('input[type=checkbox],input[type=radio]');
+                  });
+                  var row = rows[rows.length - 1];
+                  if (!row) return 'WAIT';
+                  var mark = row.querySelector('input[type=checkbox],input[type=radio]');
+                  if (!mark.checked) mark.click();
+                  var newBtn = find(d, 'new');
+                  var removes = [].slice.call(d.querySelectorAll('button,input[type=button],input[type=submit],a,span,td,li,div')).filter(function(e) {
+                    return shown(e) && e.children.length <= 1 && label(e) === 'remove';
+                  });
+                  var btn = removes.filter(function(e) { return /^(A|BUTTON|INPUT)/.test(e.tagName) || e.onclick || (newBtn && e.tagName === newBtn.tagName && e.className === newBtn.className); })[0] || removes[0];
+                  if (!btn) return 'WAIT';
+                  press(btn);
+                  return 'REMOVED';
+                }
                 if (listed) return 'BLOCKED';
                 if (hgSent) return 'WAIT';
                 var inputs = [].slice.call(d.querySelectorAll('input')).filter(function(e) {
