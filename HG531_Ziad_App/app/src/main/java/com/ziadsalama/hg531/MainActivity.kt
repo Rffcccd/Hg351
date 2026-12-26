@@ -90,6 +90,8 @@ class MainActivity : Activity() {
     private lateinit var logText: TextView
     private lateinit var devicesCountText: TextView
     private lateinit var devicesListText: TextView
+    private lateinit var devicesBox: LinearLayout
+    private var lastDevices = org.json.JSONArray()
     private lateinit var devicesRefreshButton: Button
     private var scanToken = 0
     private var scanRunning = false
@@ -404,6 +406,8 @@ class MainActivity : Activity() {
             layoutDirection = View.LAYOUT_DIRECTION_LTR
         }
         devicesCard.addView(devicesListText, matchWrap(bottom = 8))
+        devicesBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        devicesCard.addView(devicesBox, matchWrap())
         devicesRefreshButton = Button(this).apply {
             text = "تحديث الأجهزة"
             isAllCaps = false
@@ -456,7 +460,7 @@ class MainActivity : Activity() {
         }, matchWrap(bottom = 12))
 
         page.addView(TextView(this).apply {
-            text = "Made by Ziad Salama Ibrahim • v2.3"
+            text = "Made by Ziad Salama Ibrahim • v2.4"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.rgb(130, 134, 139))
             gravity = Gravity.CENTER
@@ -1213,26 +1217,113 @@ class MainActivity : Activity() {
     }
 
     private fun showDevices(arr: org.json.JSONArray) {
-        val lines = (0 until arr.length()).map { i ->
-            val d = arr.getJSONObject(i)
-            val name = d.optString("name")
-            "${i + 1}. ${deviceKind(name)}\n     ${name.ifBlank { "بدون اسم" }}\n     ${d.optString("ip")}  •  ${d.optString("mac")}"
-        }
+        lastDevices = arr
         devicesCountText.text = "عدد الأجهزة: ${arr.length()}"
-        finishScan(lines.joinToString("\n\n"))
+        finishScan("اضغط على أي جهاز لتسميته.")
+        renderDevices()
     }
 
-    private fun deviceKind(name: String): String {
+    private fun renderDevices() {
+        devicesBox.removeAllViews()
+        val names = getSharedPreferences("device_names", Context.MODE_PRIVATE)
+        val mine = myAddresses()
+        for (i in 0 until lastDevices.length()) {
+            val d = lastDevices.getJSONObject(i)
+            val mac = d.optString("mac")
+            val ip = d.optString("ip")
+            val routerName = d.optString("name")
+            val saved = names.getString(mac, "").orEmpty()
+            val isMe = mine.contains(ip)
+            val (icon, kind) = deviceKind(saved.ifBlank { routerName }, mac, isMe)
+            val title = saved.ifBlank { routerName.ifBlank { kind } }
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                background = roundRect(
+                    if (isMe) Color.rgb(238, 249, 242) else Color.rgb(248, 249, 251),
+                    dp(14).toFloat(), if (isMe) successGreen else dividerColor, dp(1)
+                )
+                setOnClickListener { renameDevice(mac, saved.ifBlank { routerName }) }
+            }
+            row.addView(TextView(this).apply {
+                text = icon
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                gravity = Gravity.CENTER
+                background = roundRect(Color.WHITE, dp(24).toFloat(), dividerColor, dp(1))
+            }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(12) })
+
+            val info = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            info.addView(TextView(this).apply {
+                text = title
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                setTextColor(textPrimary)
+                typeface = Typeface.DEFAULT_BOLD
+            })
+            val note = if (isMe) "هذا الموبايل" else if (title != kind) kind else ""
+            if (note.isNotEmpty()) info.addView(TextView(this).apply {
+                text = note
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(if (isMe) successGreen else textSecondary)
+            })
+            info.addView(TextView(this).apply {
+                text = "$ip   •   $mac"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setTextColor(textSecondary)
+                textDirection = View.TEXT_DIRECTION_LTR
+            })
+            row.addView(info, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(TextView(this).apply {
+                text = "✎"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                setTextColor(textSecondary)
+            })
+            devicesBox.addView(row, matchWrap(bottom = 8))
+        }
+    }
+
+    private fun renameDevice(mac: String, current: String) {
+        val input = EditText(this).apply {
+            setText(current)
+            hint = "مثلاً: تليفون أحمد"
+            isSingleLine = true
+        }
+        val names = getSharedPreferences("device_names", Context.MODE_PRIVATE)
+        android.app.AlertDialog.Builder(this)
+            .setTitle("اسم الجهاز")
+            .setView(input)
+            .setPositiveButton("حفظ") { _, _ ->
+                names.edit().putString(mac, input.text.toString().trim()).apply()
+                renderDevices()
+            }
+            .setNegativeButton("إلغاء", null)
+            .show()
+    }
+
+    private fun myAddresses(): Set<String> = try {
+        java.net.NetworkInterface.getNetworkInterfaces().toList()
+            .flatMap { it.inetAddresses.toList() }
+            .mapNotNull { it.hostAddress }
+            .toSet()
+    } catch (e: Exception) {
+        emptySet()
+    }
+
+    private fun deviceKind(name: String, mac: String, isMe: Boolean): Pair<String, String> {
         val n = name.lowercase(Locale.ROOT)
         fun has(vararg keys: String) = keys.any { n.contains(it) }
+        // Phones usually use a private (locally administered) Wi-Fi MAC: second hex digit 2, 6, A or E.
+        val privateMac = mac.length > 1 && mac[1].uppercaseChar() in "26AE"
         return when {
-            n.isBlank() -> "❔ جهاز غير معروف"
-            has("iphone") -> "📱 آيفون"
-            has("ipad", "tab") -> "📱 تابلت"
-            has("tv", "bravia", "chromecast") -> "📺 تلفزيون"
-            has("desktop", "laptop", "-pc", "macbook", "windows") -> "💻 كمبيوتر"
-            has("android", "galaxy", "samsung", "redmi", "xiaomi", "poco", "oppo", "realme", "vivo", "huawei", "honor", "infinix", "tecno", "nokia", "oneplus", "phone") -> "📱 تليفون"
-            else -> "🔹 جهاز"
+            has("iphone", "ايفون", "آيفون") -> "📱" to "آيفون"
+            has("ipad", "tablet", "galaxy tab", "تابلت") -> "📱" to "تابلت"
+            has("tv", "bravia", "chromecast", "تلفزيون", "شاشة") -> "📺" to "تلفزيون"
+            has("desktop", "laptop", "-pc", "macbook", "windows", "كمبيوتر", "لابتوب") -> "💻" to "كمبيوتر"
+            has("android", "galaxy", "samsung", "redmi", "xiaomi", "poco", "oppo", "realme", "vivo", "huawei", "honor", "infinix", "tecno", "nokia", "phone", "تليفون", "موبايل") -> "📱" to "تليفون"
+            isMe -> "📱" to "تليفون"
+            privateMac -> "📱" to "غالباً تليفون"
+            else -> "🔌" to "جهاز"
         }
     }
 
@@ -1285,6 +1376,10 @@ class MainActivity : Activity() {
                     scanSources = if (src == null) emptyList() else (0 until src.length()).map { src.getString(it) }
                     log("مصدر القائمة: ${scanSources.joinToString()}")
                     showDevices(arr)
+                    if ((0 until arr.length()).all { arr.getJSONObject(it).optString("name").isBlank() }) {
+                        val info = obj.optJSONArray("info")
+                        if (info != null) for (i in 0 until info.length()) log(info.getString(i))
+                    }
                 } else {
                     scanLastResult = result
                     handler.postDelayed({ scanStep(token) }, 250L)
@@ -1304,6 +1399,7 @@ class MainActivity : Activity() {
     private fun finishScan(message: String) {
         devicesListText.text = message
         stopDeviceScan()
+        log("انتهت قراءة الأجهزة.")
         if (phase == Phase.IDLE) unbindWifiNetwork()
     }
 
@@ -1466,8 +1562,10 @@ class MainActivity : Activity() {
               var good = /lan|host|dhcp|device|user|station|wlan|status|connect|equip|client/i;
               var prefix = hgHost.split('.').slice(0, 3).join('.') + '.';
               function pickName(rec) {
-                var parts = [], m, re = /"([^"<>]*)"|'([^'<>]*)'|<td[^>]*>([\s\S]*?)<\/td>/gi;
-                while ((m = re.exec(rec))) parts.push(m[1] || m[2] || m[3] || '');
+                rec = rec.replace(/\b(class|id|name|align|valign|width|height|style|colspan|type|value|bgcolor)\s*=\s*\\?("[^"]*"|'[^']*'|[\w%#\-]+)/gi, ' ');
+                var parts = [], m;
+                var re = /<td\b/i.test(rec) ? /<td[^>]*>([\s\S]*?)<\/td>/gi : /"([^"<>]*)"|'([^'<>]*)'/g;
+                while ((m = re.exec(rec))) parts.push(m[1] || m[2] || '');
                 for (var i = 0; i < parts.length; i++) {
                   var v = parts[i].replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').trim();
                   if (v.length < 2 || v.length > 40 || !/[a-z\u0600-\u06ff]/i.test(v)) continue;
@@ -1480,7 +1578,8 @@ class MainActivity : Activity() {
               function scan(text, src) {
                 if (!text) return;
                 text = text.replace(/\\x([0-9a-f]{2})/gi, function(m, h) { return String.fromCharCode(parseInt(h, 16)); });
-                var records = text.split(/<\/tr>|\)\s*,|\}|\n\s*\n|;/i);
+                var rowRe = /<tr\b[\s\S]*?<\/tr>/gi;
+                var records = (text.match(rowRe) || []).concat(text.replace(rowRe, ';').split(/\)\s*,|\}|\n\s*\n|;/));
                 for (var i = 0; i < records.length; i++) {
                   var macs = records[i].match(/\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b/gi);
                   var ips = records[i].match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g);
