@@ -99,6 +99,8 @@ class MainActivity : Activity() {
     private var blockTitle = ""
     private var unblocking = false
     private var absentReads = 0
+    private var triedDirect = false
+    private var lastBlockState = ""
     private var blockTick = 0
     private var blockSubmitted = false
     private var blockLoginAt = 0L
@@ -470,7 +472,7 @@ class MainActivity : Activity() {
         }, matchWrap(bottom = 12))
 
         page.addView(TextView(this).apply {
-            text = "Made by Ziad Salama Ibrahim • v2.7"
+            text = "Made by Ziad Salama Ibrahim • v2.8"
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTextColor(Color.rgb(130, 134, 139))
             gravity = Gravity.CENTER
@@ -1390,6 +1392,8 @@ class MainActivity : Activity() {
         blockTitle = title
         unblocking = unblock
         absentReads = 0
+        triedDirect = false
+        lastBlockState = ""
         blockTick = 0
         blockSubmitted = false
         blockLoginAt = 0L
@@ -1413,11 +1417,13 @@ class MainActivity : Activity() {
             )
             return
         }
-        val script = JS_HELPERS + "var hgMac = ${JSONObject.quote(blockMac)};\nvar hgSent = $blockSubmitted;\nvar hgUnblock = $unblocking;\n" + BLOCK_JS
+        val script = JS_HELPERS + "var hgMac = ${JSONObject.quote(blockMac)};\nvar hgSent = $blockSubmitted;\nvar hgUnblock = $unblocking;\nvar hgTried = $triedDirect;\n" + BLOCK_JS
         web.evaluateJavascript(script) { raw ->
             if (!blockRunning || token != blockToken) return@evaluateJavascript
             val state = raw?.trim('"').orEmpty()
-            log("الحظر: $state")
+            if (state != lastBlockState) log("الحظر: $state")
+            lastBlockState = state
+            if (state.startsWith("GOTO")) triedDirect = true
             var wait = 900L
             when (state) {
                 "LOGIN" -> if (System.currentTimeMillis() - blockLoginAt > 4000L) {
@@ -1748,7 +1754,7 @@ class MainActivity : Activity() {
                 if (text.indexOf('filtering mode') < 0) continue;
                 var radios = d.querySelectorAll('input[type=radio]');
                 var box = d.querySelector('input[type=checkbox]');
-                if (radios.length < 2 || !box) return 'WAIT';
+                if (radios.length < 2 || !box) return 'WAIT_CONTROLS radios=' + radios.length + ' checkbox=' + (box ? 1 : 0);
                 if (radios[1].checked) return 'WHITELIST';
                 if (!box.checked) { if (st.enable) return 'WAIT'; st.enable = 1; box.click(); return 'ENABLE'; }
                 if (!radios[0].checked) { radios[0].click(); return 'BLACKLIST'; }
@@ -1764,7 +1770,7 @@ class MainActivity : Activity() {
                     return norm(e.innerText).replace(/-/g, ':').indexOf(hgMac.toLowerCase()) >= 0 && e.querySelector('input[type=checkbox],input[type=radio]');
                   });
                   var row = rows[rows.length - 1];
-                  if (!row) return 'WAIT';
+                  if (!row) return 'WAIT_ROW';
                   var mark = row.querySelector('input[type=checkbox],input[type=radio]');
                   if (!mark.checked) mark.click();
                   var newBtn = find(d, 'new');
@@ -1772,7 +1778,7 @@ class MainActivity : Activity() {
                     return shown(e) && e.children.length <= 1 && label(e) === 'remove';
                   });
                   var btn = removes.filter(function(e) { return /^(A|BUTTON|INPUT)/.test(e.tagName) || e.onclick || (newBtn && e.tagName === newBtn.tagName && e.className === newBtn.className); })[0] || removes[0];
-                  if (!btn) return 'WAIT';
+                  if (!btn) return 'WAIT_REMOVE';
                   press(btn);
                   return 'REMOVED';
                 }
@@ -1784,14 +1790,33 @@ class MainActivity : Activity() {
                 if (inputs.length !== 1) {
                   var add = find(d, 'new');
                   if (add) { press(add); return 'NEW'; }
-                  return 'WAIT';
+                  return 'WAIT_NEW inputs=' + inputs.length;
                 }
                 var submit = null;
                 for (var up = inputs[0].parentElement; up && !submit; up = up.parentElement) submit = find(up, 'submit');
-                if (!submit) return 'WAIT';
+                if (!submit) return 'WAIT_SUBMIT';
                 hgSetValue(inputs[0], hgMac);
                 press(submit);
                 return 'SUBMITTED';
+              }
+              if (!hgTried) {
+                var sources = docs.map(function(x) { return { base: x.location.href, text: x.documentElement.innerHTML }; });
+                try {
+                  var req = new XMLHttpRequest();
+                  req.open('GET', '/js/usermenu.js', false);
+                  req.send();
+                  if (req.status === 200) sources.push({ base: location.origin + '/', text: req.responseText });
+                } catch (e) {}
+                for (var m = 0; m < sources.length; m++) {
+                  var links = sources[m].text.match(/[\w\/.\-]*(?:wlan|wl|mac)[\w\-]*(?:filter|acl)[\w\-]*\.asp|[\w\/.\-]*filter[\w\-]*wlan[\w\-]*\.asp/i);
+                  if (!links) continue;
+                  var link = links[0];
+                  if (link.charAt(0) !== '/' && link.indexOf('html/') === 0) link = '/' + link;
+                  var target;
+                  try { target = new URL(link, sources[m].base).href; } catch (e) { continue; }
+                  location.href = target;
+                  return 'GOTO ' + target;
+                }
               }
               for (var q = 0; q < docs.length; q++) {
                 var tab = find(docs[q], 'wlan filtering');
@@ -1808,7 +1833,9 @@ class MainActivity : Activity() {
                 else press(basic);
                 return 'NAV';
               }
-              return 'WAIT';
+              return 'WAIT_NOMENU ' + docs.map(function(x) {
+                return x.location.pathname + ' [' + norm(x.body ? x.body.innerText : '').slice(0, 80) + ']';
+              }).join(' ; ');
             })();
         """.trimIndent()
 
